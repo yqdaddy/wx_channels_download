@@ -14,3 +14,6 @@ func request_admin_permission() bool {
 	return false
 }
 
+func request_admin_permission_and_wait() (started bool, exited bool) {
+	return false, false
+}

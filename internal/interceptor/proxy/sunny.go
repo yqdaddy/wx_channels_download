@@ -20,6 +20,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/qtgolang/SunnyNet/SunnyNet"
+	"github.com/qtgolang/SunnyNet/src/Certificate"
 	"github.com/qtgolang/SunnyNet/src/http"
 	"github.com/qtgolang/SunnyNet/src/public"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -31,9 +32,18 @@ type SunnyNetProxy struct {
 	plugins  []interface{}
 }
 
-func NewProxy(cert []byte, private_key []byte, upstreamProxy string, tunEnabled bool, proxyPort int) (InnerProxy, error) {
-	Sunny := SunnyNet.NewSunny()
-	return &SunnyNetProxy{Sunny: Sunny}, nil
+func NewProxy(cert []byte, private_key []byte, upstream_proxy string, tun_enabled bool, proxy_hostname string, proxy_port int, default_interface string, tcp_relay_config *TCPRelayConfig) (InnerProxy, error) {
+	manager_id := Certificate.CreateCertificate()
+	defer Certificate.RemoveCertificate(manager_id)
+	manager := Certificate.LoadCertificateContext(manager_id)
+	if !manager.LoadX509Certificate("", string(cert), string(private_key)) {
+		return nil, fmt.Errorf("failed to load proxy root certificate")
+	}
+	sunny := SunnyNet.NewSunny().SetCert(manager_id)
+	if sunny.Error != nil {
+		return nil, sunny.Error
+	}
+	return &SunnyNetProxy{Sunny: sunny}, nil
 }
 
 func (p *SunnyNetProxy) Start(port int) error {
@@ -51,10 +61,10 @@ func (p *SunnyNetProxy) Start(port int) error {
 	if runtime.GOOS == "windows" {
 		success := p.Sunny.OpenDrive(0)
 		if success {
-			fmt.Println("进程代理驱动启动成功")
+			fmt.Println("Process proxy driver started successfully")
 			p.Sunny.ProcessAddName("WeChatAppEx.exe")
 		} else {
-			fmt.Println("进程代理驱动启动失败，使用系统代理")
+			fmt.Println("Process proxy driver failed to start, using system proxy")
 		}
 	}
 	return nil
@@ -96,8 +106,9 @@ type SunnyNetContext struct {
 }
 
 type SunnyNetContextReq struct {
-	URL  SunnyNetContextURL
-	Body []byte
+	URL    SunnyNetContextURL
+	Body   []byte
+	Header http.Header
 }
 type SunnyNetContextURL struct {
 	Hostname func() string
@@ -170,7 +181,7 @@ func (c *sunnyBridgeContext) Req() *ContextReq {
 			RawQuery: r.URL.RawQuery,
 		},
 		Body:   bytes.NewReader(r.Body),
-		Header: nil,
+		Header: h.Header(r.Header),
 	}
 }
 
@@ -178,7 +189,7 @@ func (c *sunnyBridgeContext) Res() *ContextRes {
 	hdr := make(h.Header)
 	if c.impl != nil && c.impl.Res != nil {
 		if rr := c.impl.Res(); rr != nil {
-			// SunnyNet 的 Header 类型与 net/http.Header 不同，保持为空以避免类型不匹配
+			// SunnyNet's Header type differs from net/http.Header; keep empty to avoid type mismatch
 			_ = rr
 		}
 	}
@@ -269,7 +280,8 @@ func (p *SunnyNetProxy) HandleHTTPRequest(Conn SunnyNet.ConnHTTP) {
 					Pathname: parsed_url.Path,
 					RawQuery: parsed_url.RawQuery,
 				},
-				Body: body,
+				Body:   body,
+				Header: Conn.GetRequestHeader(),
 			}
 			return &req
 		}
@@ -296,7 +308,7 @@ func (p *SunnyNetProxy) HandleHTTPRequest(Conn SunnyNet.ConnHTTP) {
 						}
 						if targetProto == "wss" {
 							targetProto = "https"
-						}				
+						}
 						targetHost := pl.Target.Host
 						targetPort := pl.Target.Port
 						if targetPort <= 0 {
@@ -328,7 +340,7 @@ func (p *SunnyNetProxy) HandleHTTPRequest(Conn SunnyNet.ConnHTTP) {
 			}
 		}
 		return
-	case public.HttpResponseOK: // 请求完成
+	case public.HttpResponseOK: // Request completed
 		ctx := &SunnyNetContext{
 			GetResponseHeader: func(key string) string {
 				return Conn.GetResponseHeader().Get(key)
@@ -387,7 +399,7 @@ func (p *SunnyNetProxy) HandleHTTPRequest(Conn SunnyNet.ConnHTTP) {
 				}
 				return b, nil
 			},
-			// 为响应阶段也提供请求信息，方便插件获取 Hostname/Path 等
+			// Also provide request info in the response phase, allowing plugins to access Hostname/Path etc.
 			Req: func() *SunnyNetContextReq {
 				u := Conn.URL()
 				parsed_url, _ := url.Parse(u)
@@ -397,7 +409,8 @@ func (p *SunnyNetProxy) HandleHTTPRequest(Conn SunnyNet.ConnHTTP) {
 						Pathname: parsed_url.Path,
 						RawQuery: parsed_url.RawQuery,
 					},
-					Body: nil,
+					Body:   nil,
+					Header: Conn.GetRequestHeader(),
 				}
 				return &req
 			},
